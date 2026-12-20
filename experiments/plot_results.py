@@ -747,7 +747,7 @@ def add_legend(axes, **options):
 LEGEND_STACK_PAD = 5.0
 
 
-def stack_below(figure, axes, legend):
+def stack_below(figure, axes, legend, align: str = "center"):
     """Axes-coordinate anchor placing a second legend's top edge under ``legend``'s bottom one.
 
     Matplotlib has no notion of one legend continuing another, and the first one's height is not
@@ -759,12 +759,16 @@ def stack_below(figure, axes, legend):
 
     ``draw_without_rendering`` is what gives the first legend its offset: until the figure has been
     laid out once, its box sits at the origin and the extent read back is meaningless.
+
+    ``align="left"`` anchors at the first legend's *left* edge instead, for a pair stacked in a
+    panel's upper-left corner; pair it with ``loc="upper left"``.
     """
     figure.draw_without_rendering()
     renderer = figure.canvas.get_renderer()
     box = legend.get_window_extent(renderer)
+    x = box.x0 if align == "left" else 0.5 * (box.x0 + box.x1)
     return axes.transAxes.inverted().transform(
-        (0.5 * (box.x0 + box.x1), box.y0 - renderer.points_to_pixels(LEGEND_STACK_PAD)))
+        (x, box.y0 - renderer.points_to_pixels(LEGEND_STACK_PAD)))
 
 
 #: Whether :func:`save_figure` writes a PNG beside each PDF. **Off by default**, and set from
@@ -947,7 +951,8 @@ def parse_config_tag(tag: str) -> KnownConfig | None:
     return config if 0 <= config.start < config.end <= TEST_START + 1e-9 else None
 
 
-def config_predictions(run: Run, in_set_only: bool = True) -> dict[str, pd.DataFrame]:
+def config_predictions(run: Run, in_set_only: bool = True,
+                       configs=None) -> dict[str, pd.DataFrame]:
     """``run``'s per-document predictions on the **shared test set**, one table per configuration.
 
     The single source every comparison figure derives from, and it makes two restrictions that
@@ -974,12 +979,15 @@ def config_predictions(run: Run, in_set_only: bool = True) -> dict[str, pd.DataF
 
     Empty for a run written before this design (a prefix sweep, or the older per-window files);
     those are skipped with a note rather than reinterpreted.
+
+    ``configs`` limits it to those configuration tags (``known0075``, ...), checked before a file
+    is opened, so a sweep that needs one cell does not read the other five. ``None`` reads all.
     """
     required = {"true_author_rank", "position"} | (set() if in_set_only else {"accept_score"})
     tables: dict[str, pd.DataFrame] = {}
     for path in sorted(run.directory.glob(f"predictions_{run.attack}_known*.csv")):
         config = parse_config_tag(path.stem[len(f"predictions_{run.attack}_"):])
-        if config is None:
+        if config is None or (configs is not None and config.tag not in configs):
             continue
         table = pd.read_csv(path)
         if "attack" in table.columns:
@@ -1121,6 +1129,27 @@ def bootstrap_band(values, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]
         point = values(np.ones(weights.shape[1] if weights.ndim == 2 else 0))
         return point, point
     return band_from_replicates(np.stack([values(row) for row in weights]))
+
+
+def bootstrap_summary(values, weights: np.ndarray
+                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`bootstrap_band` plus the pointwise **standard error**, from the same replicates.
+
+    The SE is the replicates' standard deviation (``ddof=1``): the spread of the curve over
+    resamples of *users*, the same unit and the same draw as the band. It is what
+    ``gen_latex.py`` prints beside a table cell. Without replicates (``--bootstrap 0``) the band
+    collapses to the curve and the SE is NaN -- not 0, which would claim a certainty the run never
+    measured.
+    """
+    if not len(weights):
+        point = values(np.ones(weights.shape[1] if weights.ndim == 2 else 0))
+        return point, point, np.full_like(point, np.nan, dtype=float)
+    replicates = np.stack([values(row) for row in weights])
+    low, high = band_from_replicates(replicates)
+    spread = np.nanstd if np.isnan(replicates).any() else np.std
+    se = (spread(replicates, axis=0, ddof=1) if len(replicates) > 1
+          else np.full(replicates.shape[1], np.nan))
+    return low, high, se
 
 
 def weighted_cmc(ranks: np.ndarray, pools: np.ndarray, ks: np.ndarray,
@@ -1810,7 +1839,7 @@ def config_identification(table: pd.DataFrame, weights: PanelWeights,
                           ).astype(float)
     order = np.argsort(score, kind="stable")     # most enrolled-looking first: accept a prefix
     curve = weighted_identification(is_ood, identified, order)
-    low, high = bootstrap_band(
+    low, high, se = bootstrap_summary(
         lambda row: weighted_identification(is_ood, identified, order, row), weights.documents)
     pools = table.loc[~is_ood, "n_candidate_authors"].to_numpy(dtype=float)
     uniform = float(chance_cmc(pools, np.array([1]))[0]) if len(pools) else float("nan")
@@ -1819,7 +1848,7 @@ def config_identification(table: pd.DataFrame, weights: PanelWeights,
                           "random": identification_baseline(uniform),
                           "random_proportional": (identification_baseline(chance)
                                                   if baseline else np.nan),
-                          "ci_low": low, "ci_high": high})
+                          "ci_low": low, "ci_high": high, "ci_se": se})
     return ConfigIdentification(curve=frame, top1=float(curve[-1]), chance=chance,
                                 n_documents=len(table),
                                 n_users=int(table["true_author"].nunique()),
@@ -1839,7 +1868,7 @@ def config_identification_authors(table: pd.DataFrame, people: pd.DataFrame,
     cover = -people["accept_score"].to_numpy(dtype=float)
     hit = people["hit_score"].to_numpy(dtype=float)
     curve = weighted_identification_any(cover, hit, is_ood)
-    low, high = bootstrap_band(
+    low, high, se = bootstrap_summary(
         lambda row: weighted_identification_any(cover, hit, is_ood, row), weights.documents)
     # Both baselines compose the accept rate *inside* the "at least once", which is what
     # `identities_at_rate` exists for and what `identification_baseline` deliberately cannot do.
@@ -1854,7 +1883,7 @@ def config_identification_authors(table: pd.DataFrame, people: pd.DataFrame,
                           "random": uniform,
                           "random_proportional": (proportional if proportional is not None
                                                   else np.nan),
-                          "ci_low": low, "ci_high": high})
+                          "ci_low": low, "ci_high": high, "ci_se": se})
     return ConfigIdentification(curve=frame, top1=float(curve[-1]), chance=chance,
                                 n_documents=len(table), n_users=len(people),
                                 n_ood=int(is_ood.sum()), level="author")
@@ -2799,7 +2828,7 @@ def draw_binned_panel(axes, series: list[Series], handles: dict, scale: float,
 
 
 def draw_identification_panel(axes, series: list[Series], handles: dict,
-                              scale: float = 1.0) -> pd.DataFrame:
+                              scale: float = 1.0, note: bool = True) -> pd.DataFrame:
     """One cell's DIR-FAR curves: what identification survives the rejection threshold.
 
     Read left to right as the attacker loosening its filter. At the left edge it accepts no
@@ -2815,6 +2844,9 @@ def draw_identification_panel(axes, series: list[Series], handles: dict,
     **The x axis is log, not the file's usual linear unit square**: most of a curve's rise happens
     below FAR=0.1, which a linear axis spends most of its width not showing. See
     :func:`log_far_axis`.
+
+    ``note=False`` leaves out the panel note (the in/out/candidate counts). Only the cross-dataset
+    figure passes it: that figure is laid out for a paper, where those counts go in the caption.
     """
     rows = []
     slots = resolve_slots([item.slot for item in series], [item.dash for item in series])
@@ -2850,6 +2882,8 @@ def draw_identification_panel(axes, series: list[Series], handles: dict,
     # The note is "X out, Y in" on one line and the known pool as "Z cand." beneath it -- the unit
     # is left to the path (`doc/` or `author/`), so the out/in pair and the pool are all counted
     # in whatever that level counts.
+    if not note:
+        return pd.concat(rows, ignore_index=True)
     first = series[0].curve
     rate = f"\nDIR@{IDENTIFICATION_NOTE_FAR:.0%} {first.dir_at(IDENTIFICATION_NOTE_FAR):.3f}"
     n_in_set = (first.n_users if first.level == "author" else first.n_documents) - first.n_ood
@@ -4103,6 +4137,543 @@ def plot_clustering_precision_recall(dataset: str, feature: str, runs: list[Clus
     return [save_figure(figure, stem)]
 
 
+# --- the cross-dataset precision/recall figure --------------------------------
+
+#: The top-level folder under ``experiments/plots/`` for figures that span corpora. It takes the
+#: place a dataset name has in every other path, so :func:`figure_family` still reads the family
+#: one segment in, and :func:`figure_datasets` answers with the datasets of the figure's runs.
+CROSS_DATASET_DIR = "cross_dataset"
+
+#: Corpus names on the cross-dataset figures, which are written for the paper and use its
+#: spelling: ``SWE-Chat`` with a capital C, and VisionArena under its full name,
+#: ``VisionArena-Chat`` (2026-12-20). Kept local rather than edited into :data:`DATASET_LABELS`,
+#: which other scripts draw too (``gaussian_bound_report.py`` titles its panels with it).
+CROSS_DATASET_LABELS = {**DATASET_LABELS, "swe_chat": "SWE-Chat",
+                        "vision_arena": "VisionArena-Chat"}
+
+#: The panels of ``cross_dataset/clustering/precision_recall/by_dataset``, in left-to-right order,
+#: with the clustering features each one draws. The figure is meant for a paper, so it shows one
+#: precision/recall panel per corpus side by side rather than three separate files.
+#:
+#: **A panel with one feature encodes the defense as marker shape**, exactly as
+#: ``precision_recall/by_algorithm/`` does. **VisionArena's panel has two features and one
+#: defense**, since no defended VisionArena split exists. Its marks therefore all use the
+#: no-defense circle, and **fill** separates the two features: the features in
+#: :data:`CROSS_DATASET_HOLLOW_FEATURES` are drawn hollow and the rest solid. No segment joins an
+#: algorithm's two points (the user's call, 2026-12-20): colour already pairs them.
+CROSS_DATASET_PR_PANELS = (
+    ("wildchat", ("gemini_embedding_2",)),
+    ("swe_chat", ("gemini_embedding_2",)),
+    ("vision_arena", ("cohere_embed_v5_pro_image", "cohere_embed_v5_pro_image_text")),
+)
+
+#: The defenses the paper figure draws, in legend order. This is a selection, not every defense
+#: on disk: DP-MLM and the Gemini EmBad arm are left out by choice (2026-12-20), so a corpus's
+#: other defended runs never reach this figure.
+CROSS_DATASET_PR_DEFENSES = (NO_DEFENSE, "styleremix", "openanonymity", "embad_summary")
+
+#: :data:`DEFENSE_LABELS` with this figure's overrides. ``embad_summary`` is labelled plain
+#: "EmBad" here because it is the only EmBad arm on the figure. The registry keeps the qualifier,
+#: which every figure with more than one arm still needs.
+CROSS_DATASET_DEFENSE_LABELS = {**DEFENSE_LABELS, "embad_summary": "EmBad"}
+
+#: VisionArena's two features as its legend block names them. The block title already names the
+#: corpus, and both features come from one model, so only the input needs saying.
+CROSS_DATASET_FEATURE_LABELS = {"cohere_embed_v5_pro_image": "Image",
+                                "cohere_embed_v5_pro_image_text": "Image + text"}
+
+#: The features drawn as hollow rings on a two-feature panel; every other feature there is solid.
+#: Image-only is hollow and image + text solid, so the solid marks are the richer input.
+#: The rings are see-through (face ``"none"``) and drawn above the solid marks, so where an
+#: algorithm's two points overlap, the ring stays visible over the dot instead of a
+#: surface-filled ring hiding it.
+CROSS_DATASET_HOLLOW_FEATURES = frozenset({"cohere_embed_v5_pro_image"})
+
+#: Title of the legend block that decodes VisionArena's fill channel (and its dash, on the
+#: DIR-FAR figure), naming the corpus as the panel headings do.
+CROSS_DATASET_FEATURE_TITLE = f"{CROSS_DATASET_LABELS['vision_arena']} embedding"
+
+#: Multiplier on every point size the figure sets: text, markers and the strokes that carry data
+#: (segments, iso-F contours), as :data:`GRID_SCALE` is for the facet grid. The figure is
+#: printed at full text width, about a third of the size it is drawn at, so at the base sizes
+#: its text would print at ~4 pt. The chrome (gridlines, spines, tick marks) is not scaled, for
+#: the same reason as on the grid.
+CROSS_DATASET_SCALE = 2.0
+
+#: Inches per unit of precision or recall. Both axes span [0, 1] plus a small overhang, and the
+#: box is sized to the data so that one unit of recall equals one unit of precision, which the
+#: iso-F contours need (see :func:`plot_clustering_precision_recall`).
+CROSS_DATASET_PANEL_UNIT = 4.8
+
+#: Horizontal gap between panels, in inches. Only x tick labels sit in it, since the shared y axis
+#: is labelled on the first panel alone. It is sized so that one panel's "1.00" clears the next
+#: panel's "0.00" at the scaled tick size: at 0.55 in the two printed as one ("1.000.00").
+CROSS_DATASET_PANEL_GAP = 0.85
+
+#: Multiplier on marker sizes, set apart from :data:`CROSS_DATASET_SCALE` and smaller than it.
+#: WildChat's points sit in one tight cluster (several defenses within 0.01 of each other), and
+#: at 2x the marks covered one another; 1.5x still prints at ~4 pt at full text width.
+CROSS_DATASET_MARKER_SCALE = 1.5
+
+#: Gap between two legend blocks in the strip under the panels, in points before scaling. Sized
+#: so the DIR-FAR figure's strip, the wider of the two, stays inside the panels' span. At 24 it
+#: ran ~0.5 in past it once "Random guessing" and "VisionArena-Chat" lengthened it, widening the
+#: whole canvas.
+CROSS_DATASET_LEGEND_GAP = 14.0
+
+
+def legend_strip(figure, axes_list: list, blocks: list[tuple[str, list, int]], scale: float,
+                 **options) -> list:
+    """Figure legends side by side under a row of panels, centred on the row as one group.
+
+    ``blocks`` is ``(title, handles, columns)`` per legend, in left-to-right order. Each block's
+    title is left-aligned over its entries, and the blocks are :data:`CROSS_DATASET_LEGEND_GAP`
+    apart. ``options`` go to every block (a longer ``handlelength`` for line samples, say).
+
+    The blocks are placed only after a first layout, because a legend's size is known only once
+    it has been drawn. Their tops sit a little under the lowest ink of any panel, which is the x
+    title where there is one, or rotated tick labels where those reach lower.
+    """
+    legends = []
+    for title, handles, columns in blocks:
+        legend = figure.legend(handles=handles, title=title, ncol=columns, loc="upper left",
+                               bbox_to_anchor=(0, 0), frameon=False, borderaxespad=0.0,
+                               fontsize=FONT_LEGEND * scale, labelcolor=TEXT_PRIMARY,
+                               alignment="left", handletextpad=0.4, columnspacing=1.2,
+                               **options)
+        style_legend(legend, scale)
+        legends.append(legend)
+    figure.draw_without_rendering()
+    renderer = figure.canvas.get_renderer()
+    lowest = min(axes.get_tightbbox(renderer).y0 for axes in axes_list)
+    top_edge = lowest - renderer.points_to_pixels(LEGEND_STACK_PAD * scale)
+    widths = [legend.get_window_extent(renderer).width for legend in legends]
+    spacing = renderer.points_to_pixels(CROSS_DATASET_LEGEND_GAP * scale)
+    span_left = axes_list[0].get_window_extent(renderer).x0
+    span_right = axes_list[-1].get_window_extent(renderer).x1
+    cursor = 0.5 * (span_left + span_right) - 0.5 * (sum(widths) + spacing * (len(widths) - 1))
+    for legend, block_width in zip(legends, widths):
+        legend.set_bbox_to_anchor(tuple(figure.transFigure.inverted().transform(
+            (cursor, top_edge))), transform=figure.transFigure)
+        cursor += block_width + spacing
+    return legends
+
+
+def cross_dataset_pr_panels(runs: list[ClusteringRun], scope: str
+                            ) -> list[tuple[str, tuple[str, ...], list[tuple]]]:
+    """``(dataset, features, [(defense, feature, table), ...])`` for each panel that has data.
+
+    A one-feature panel draws every defense in :data:`CROSS_DATASET_PR_DEFENSES` that has a run.
+    A two-feature panel draws the undefended run of each feature.
+    """
+    panels = []
+    for dataset, features in CROSS_DATASET_PR_PANELS:
+        found = {(run.feature, run.defense): run for run in runs if run.dataset == dataset}
+        keys = ([(features[0], defense) for defense in CROSS_DATASET_PR_DEFENSES]
+                if len(features) == 1 else [(feature, NO_DEFENSE) for feature in features])
+        entries = [(defense, feature, clustering_results(found[(feature, defense)], scope))
+                   for feature, defense in keys if (feature, defense) in found]
+        entries = [entry for entry in entries if not entry[2].empty]
+        if entries:
+            panels.append((dataset, features, entries))
+    return panels
+
+
+def cross_dataset_pr_runs(runs: list[ClusteringRun]) -> tuple[ClusteringRun, ...] | None:
+    """The runs the cross-dataset figure draws, or ``None`` when any panel would have none.
+
+    **The figure is planned only when it is complete.** ``--features`` narrows the clustering runs
+    too, and the usual WildChat/SWE-chat sweep names only those corpora's features. Under that
+    sweep a partial plan would redraw this figure without its VisionArena panel. Planning nothing
+    leaves the figure on disk as it was.
+    """
+    wanted = {(dataset, feature, defense)
+              for dataset, features in CROSS_DATASET_PR_PANELS for feature in features
+              for defense in (CROSS_DATASET_PR_DEFENSES if len(features) == 1 else (NO_DEFENSE,))}
+    members = tuple(run for run in runs if (run.dataset, run.feature, run.defense) in wanted)
+    present = {run.dataset for run in members}
+    return members if all(dataset in present for dataset, _ in CROSS_DATASET_PR_PANELS) else None
+
+
+def plot_clustering_precision_recall_by_dataset(runs: list[ClusteringRun], output_dir: Path,
+                                                scope: str = "all") -> list[Path]:
+    """Every corpus's precision/recall panel in one row, with one shared legend under them.
+
+    It is :func:`plot_clustering_precision_recall` laid out for a paper, and it keeps that
+    figure's vocabulary unchanged: colour is the algorithm, shape is the defense (fill is the
+    feature on the VisionArena panel, see :data:`CROSS_DATASET_PR_PANELS`), grey crosses mark
+    the reference partitions, and dashed iso-F contours give the frame. Each corpus's reference
+    partitions come from its own run, since the singleton floor is a property of the collection
+    (:data:`CLUSTERING_SCOPES`).
+
+    **What changes is the layout, all of it to save space on a page:**
+
+    - **One axis title per axis** rather than one per panel: precision on the first panel and
+      recall under the middle one. The y tick labels are drawn only on the first panel, since
+      every panel spans the same unit square.
+    - **The iso-F levels are labelled once**, on the right edge of the last panel. A contour
+      leaves every panel at the same height, so the label applies across the whole row.
+    - **The Singletons label sits to the right of its mark** instead of above it. Above it would
+      run into the panel heading, which this figure has and the standalone one does not.
+    - **The legend is a strip under the panels**, three blocks side by side (algorithm, defense,
+      VisionArena embedding), two rows each. None fits inside a panel at this size: the empty
+      top-right corner of a precision/recall panel is the obvious place, but a four-row block at
+      the scaled size reaches the Leiden and Connected components points on SWE-chat and
+      VisionArena.
+
+    Everything is drawn at :data:`CROSS_DATASET_SCALE` and the panel box is placed in inches,
+    so the geometry does not depend on ``tight_layout``.
+    """
+    panels = cross_dataset_pr_panels(runs, scope)
+    if not panels:
+        return []
+    scale, mark = CROSS_DATASET_SCALE, CROSS_DATASET_MARKER_SCALE
+    markers = defense_markers(list(CROSS_DATASET_PR_DEFENSES))
+    hollow_width = 1.6 * mark
+
+    unit, gap = CROSS_DATASET_PANEL_UNIT, CROSS_DATASET_PANEL_GAP
+    box_width, box_height = 1.02 * unit, 1.05 * unit
+    # Generous margins: `save_figure` crops to the artists, so a margin only has to be large
+    # enough that nothing is drawn outside the canvas before the crop.
+    left, right, top, bottom = 1.4, 1.3, 0.8, 3.2
+    width = left + len(panels) * box_width + (len(panels) - 1) * gap + right
+    height = bottom + box_height + top
+    figure = plt.figure(figsize=(width, height))
+    figure.patch.set_facecolor(SURFACE)
+
+    rows, axes_list = [], []
+    for index, (dataset, features, entries) in enumerate(panels):
+        x0 = left + index * (box_width + gap)
+        axes = figure.add_axes((x0 / width, bottom / height, box_width / width,
+                                box_height / height))
+        axes_list.append(axes)
+        paired = len(features) > 1
+
+        def point(table, name):
+            row = table[table["algorithm"] == name]
+            if row.empty:
+                return None
+            return (float(row["bcubed_recall"].iloc[0]), float(row["bcubed_precision"].iloc[0]),
+                    float(row["bcubed_f"].iloc[0]))
+
+        for name in CLUSTERING_DRAWN_ALGORITHMS:
+            colour = clustering_style(name)
+            for defense, feature, table in entries:
+                found = point(table, name)
+                if found is None:
+                    continue
+                recall, precision, score = found
+                marker = markers[defense]
+                size = CLUSTERING_PR_MARKER_SIZE * MARKER_SIZE_SCALE[marker] * mark
+                if paired and feature in CROSS_DATASET_HOLLOW_FEATURES:
+                    axes.plot(recall, precision, marker=marker, markersize=size,
+                              markerfacecolor="none", markeredgecolor=colour,
+                              markeredgewidth=hollow_width, linestyle="none", zorder=5)
+                else:
+                    axes.plot(recall, precision, marker=marker, markersize=size, color=colour,
+                              markeredgewidth=0, linestyle="none", zorder=4)
+                rows.append({"dataset": dataset, "defense": defense, "feature": feature,
+                             "algorithm": name, "bcubed_recall": recall,
+                             "bcubed_precision": precision, "bcubed_f": score,
+                             "is_reference": False})
+
+        # The reference partitions of this corpus. They depend only on the documents, so any of
+        # the panel's runs gives them; the first is the undefended one wherever there is a choice.
+        offsets = {"baseline_singleton": (6 * scale, 0),
+                   "baseline_single_cluster": (-8 * scale, 8 * scale),
+                   "baseline_random": (0, 8 * scale)}
+        alignment = {"baseline_singleton": ("left", "center"),
+                     "baseline_single_cluster": ("right", "baseline"),
+                     "baseline_random": ("center", "baseline")}
+        defense, feature, base = entries[0]
+        for name, _ in clustering_scores(base, CLUSTERING_PR_BASELINES, "bcubed_f"):
+            recall, precision, score = point(base, name)
+            axes.plot(recall, precision, marker="x", markersize=MARKER_SIZE * mark,
+                      markeredgewidth=1.0 * mark, color=TEXT_MUTED, linestyle="none", zorder=3)
+            axes.annotate(CLUSTERING_LABELS[name], (recall, precision),
+                          textcoords="offset points", xytext=offsets[name],
+                          ha=alignment[name][0], va=alignment[name][1],
+                          fontsize=FONT_ANNOTATION * scale, color=TEXT_MUTED)
+            rows.append({"dataset": dataset, "defense": defense, "feature": feature,
+                         "algorithm": name, "bcubed_recall": recall,
+                         "bcubed_precision": precision, "bcubed_f": score, "is_reference": True})
+
+        # Iso-F contours, constructed exactly as on the standalone figure (see the notes there on
+        # the forced end point and the tolerance). Labelled on the last panel only.
+        base_grid = np.linspace(0.01, 1.0, 200)
+        for level in CLUSTERING_ISO_F_LEVELS:
+            grid = np.union1d(base_grid, [level / (2 - level)])
+            precision = level * grid / (2 * grid - level)
+            usable = (precision > 0) & (precision <= 1.0 + ISO_F_EDGE_TOLERANCE)
+            axes.plot(grid[usable], np.minimum(precision[usable], 1.0), color=AXIS,
+                      linewidth=0.9 * scale, linestyle=BASELINE_DASH, zorder=1)
+            if index == len(panels) - 1:
+                axes.annotate(f"F={level:g}", (1.0, level / (2 - level)),
+                              textcoords="offset points", xytext=(5 * scale, 0), ha="left",
+                              va="center", fontsize=FONT_ANNOTATION * scale, color=TEXT_MUTED,
+                              annotation_clip=False)
+
+        middle = index == len(panels) // 2
+        # The heading at the axis-title size rather than the larger panel-title one: at 2x the
+        # latter is 26 pt bold, which outweighs everything else on the row.
+        style_axes(axes, "BCubed recall" if middle else "",
+                   "BCubed precision" if index == 0 else "", CROSS_DATASET_LABELS[dataset],
+                   title_size=FONT_AXIS_LABEL, scale=scale)
+        # Tick padding scaled with the text it separates: at the default 3.5 pt the first panel's
+        # two "0.00" labels touch at the origin.
+        axes.tick_params(pad=4.0 * scale)
+        axes.set_xlim(0, 1.02)
+        axes.set_ylim(0, 1.05)
+        quarter_ticks(axes.xaxis)
+        quarter_ticks(axes.yaxis)
+        axes.set_aspect("equal", adjustable="box")
+        if index > 0:
+            axes.tick_params(labelleft=False)
+
+    # --- the shared legend strip ---------------------------------------------
+    marker_size = CLUSTERING_PR_MARKER_SIZE * mark
+    by_algorithm = [plt.Line2D([], [], marker="o", linestyle="none",
+                               markersize=marker_size * MARKER_SIZE_SCALE["o"],
+                               color=clustering_style(name), markeredgewidth=0,
+                               label=CLUSTERING_LABELS[name])
+                    for name in CLUSTERING_DRAWN_ALGORITHMS]
+    drawn_defenses = [defense for defense in CROSS_DATASET_PR_DEFENSES
+                      if any(entry[0] == defense for _, features, entries in panels
+                             if len(features) == 1 for entry in entries)]
+    by_defense = [plt.Line2D([], [], marker=markers[defense], linestyle="none",
+                             markersize=marker_size * MARKER_SIZE_SCALE[markers[defense]],
+                             color=TEXT_SECONDARY, markeredgewidth=0,
+                             label=CROSS_DATASET_DEFENSE_LABELS[defense])
+                  for defense in drawn_defenses]
+    blocks = [("Algorithm", by_algorithm, 2), ("Defense", by_defense, 2)]
+    paired_features = [entry[1] for _, features, entries in panels if len(features) > 1
+                       for entry in entries]
+    if paired_features:
+        by_feature = [plt.Line2D([], [], marker="o", linestyle="none",
+                                 markersize=marker_size * MARKER_SIZE_SCALE["o"],
+                                 **({"markerfacecolor": "none",
+                                     "markeredgecolor": TEXT_SECONDARY,
+                                     "markeredgewidth": hollow_width}
+                                    if feature in CROSS_DATASET_HOLLOW_FEATURES
+                                    else {"color": TEXT_SECONDARY, "markeredgewidth": 0}),
+                                 label=CROSS_DATASET_FEATURE_LABELS.get(feature,
+                                                                        FEATURE_LABELS[feature]))
+                      for feature in paired_features]
+        blocks.append((CROSS_DATASET_FEATURE_TITLE, by_feature, 1))
+
+    legend_strip(figure, axes_list, blocks, scale)
+
+    stem = output_dir / CLUSTERING_SCOPES[scope][0] / "precision_recall" / "by_dataset"
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(stem.parent / f"{stem.name}.csv", index=False)
+    return [save_figure(figure, stem)]
+
+
+# --- the cross-dataset DIR-FAR figure ------------------------------------------
+
+#: The panels of ``cross_dataset/openset/dirfar/author/by_dataset/base_known0075``, left to
+#: right, with the features each one draws. It shows **one cell of the configuration grid per
+#: corpus**, side by side for a paper, instead of three 3x3 grids: undefended runs only, at
+#: :data:`CROSS_DATASET_DIRFAR_CONFIG`. Colour is the attack and the dash is the feature, as on a
+#: ``by_attack`` figure.
+CROSS_DATASET_DIRFAR_PANELS = (
+    ("wildchat", ("gemini_embedding_2", "char_ngram_tfidf")),
+    ("swe_chat", ("gemini_embedding_2", "char_ngram_tfidf")),
+    ("vision_arena", ("cohere_embed_v5_pro_image_text", "cohere_embed_v5_pro_image")),
+)
+
+#: The curve family the figure draws (author level, the ``openset/dirfar/author`` family) and its
+#: one known configuration, the known side [0, 75%).
+CROSS_DATASET_DIRFAR_KIND = "identification_authors"
+CROSS_DATASET_DIRFAR_CONFIG = "known0075"
+
+#: ``(label, dash)`` per feature on this figure, overriding :data:`FEATURE_LABELS` and
+#: :data:`FEATURE_DASHES`. Gemini Embedding 2 is plain "Embedding" here (2026-12-20).
+#: VisionArena's image + text vector takes the same solid line: it is that corpus's embedding of
+#: the whole conversation. Its own legend block names the two, so a solid line is "the embedding"
+#: on every panel. **Image-only takes a shorter dash than its registered (8, 2)**: the legend uses
+#: the default sample length (2 em, 40 pt at this scale), and one (8, 2) period at this line width
+#: is exactly 40 pt, so its sample drew as a single unbroken stroke that read as solid.
+CROSS_DATASET_DIRFAR_FEATURES = {
+    "gemini_embedding_2": ("Embedding", FEATURE_DASHES["gemini_embedding_2"]),
+    "char_ngram_tfidf": (FEATURE_LABELS["char_ngram_tfidf"], FEATURE_DASHES["char_ngram_tfidf"]),
+    "cohere_embed_v5_pro_image_text": ("Image + text", ()),
+    "cohere_embed_v5_pro_image": ("Image", (4, 2)),
+}
+
+#: The legend blocks that decode the dash, as ``(title, features)`` in legend order.
+CROSS_DATASET_DIRFAR_DASH_BLOCKS = (
+    ("Feature", ("gemini_embedding_2", "char_ngram_tfidf")),
+    (CROSS_DATASET_FEATURE_TITLE, ("cohere_embed_v5_pro_image_text", "cohere_embed_v5_pro_image")),
+)
+
+#: Each panel's y axis as ``(top, tick step)``. A corpus not listed takes the unit square. The
+#: scales differ, so every panel carries its own y tick labels. WildChat's is the grid's own zoom
+#: (:data:`PANEL_Y_LIMITS`). VisionArena's highest curve ends at 0.102 (image + text, nearest
+#: centroid, measured 2026-12-20), so [0, 0.12] keeps five evenly spaced gridlines from 0, as the
+#: WildChat zoom does; [0, 0.2] left half the panel empty. **The top is exact, so a band above it
+#: is clipped**: check the widest ``ci_high`` before drawing this under ``--bands``.
+CROSS_DATASET_DIRFAR_Y_LIMITS = {
+    "wildchat": PANEL_Y_LIMITS[(CROSS_DATASET_DIRFAR_KIND, "wildchat")],
+    "vision_arena": (0.12, 0.03),
+}
+
+#: Legend label of the grey dashed line: the proportional chance baseline, drawn as an attack
+#: that reads no text (see :func:`identification_baseline` and :class:`ProportionalBaseline`).
+CROSS_DATASET_DIRFAR_CHANCE_LABEL = "Random guessing"
+
+#: Side of one (square) panel, and the gap between panels, in inches. The gap holds the next
+#: panel's own y tick labels, rotated 45 degrees as on the grid.
+#:
+#: **The panel side is set so the saved figure is as wide as the cross-dataset precision/recall
+#: figure (18.5 in)**. Both are set at full text width in the paper and drawn at the same point
+#: sizes, so equal widths are what make their text print at the same size. At 4.6 in this figure
+#: came out 17.2 in wide, and its text printed 8% larger than the clustering figure's.
+CROSS_DATASET_DIRFAR_PANEL = 5.035
+CROSS_DATASET_DIRFAR_GAP = 1.05
+
+
+def cross_dataset_dirfar_runs(runs: list[Run]) -> dict[str, tuple[Run, ...]] | None:
+    """The undefended runs each panel draws, by dataset, or ``None`` if any panel has none.
+
+    It is planned only when complete, for the same reason as :func:`cross_dataset_pr_runs`: the
+    WildChat/SWE-chat sweep names only those corpora's features, and must not redraw this figure
+    without its VisionArena panel.
+    """
+    groups = {}
+    for dataset, features in CROSS_DATASET_DIRFAR_PANELS:
+        groups[dataset] = tuple(sorted(
+            (run for run in runs if run.dataset == dataset and run.defense == NO_DEFENSE
+             and run.feature in features),
+            key=lambda run, features=features: (features.index(run.feature),
+                                                ATTACK_SLOTS[run.attack])))
+    return groups if all(groups.values()) else None
+
+
+def plot_identification_by_dataset(panels: list[tuple[str, list[tuple[Run, object]]]],
+                                   output_dir: Path) -> list[Path]:
+    """Every corpus's author-level DIR-FAR curves at one known configuration, in one row.
+
+    Each panel is what one cell of that corpus's ``openset/dirfar/author/by_attack/base`` grid
+    shows, drawn by the same :func:`draw_identification_panel`, so the curves, the log FAR axis
+    and the grey chance line are unchanged. **What changes is the frame**, as on the cross-dataset
+    precision/recall figure:
+
+    - **No panel note and no ``[0%, 75%] known`` heading.** Every panel is the same
+      configuration, so the heading would repeat itself. It is replaced by the corpus name, and
+      the in/out/candidate counts belong in the caption (they are still in each corpus's grid
+      figure and its companion CSV).
+    - **One axis title per axis**: DIR on the first panel and FAR under the middle one. The y
+      *tick labels* are on every panel, unlike the grid's, because the y scales differ by corpus
+      (:data:`CROSS_DATASET_DIRFAR_Y_LIMITS`).
+    - **The legend is inside the panels' upper-left corners**, which every curve leaves empty:
+      the attack (colour, plus the grey chance line as "Random guessing") and the text corpora's
+      features in the first panel, and VisionArena's own dash block in its panel
+      (:data:`CROSS_DATASET_DIRFAR_DASH_BLOCKS`).
+
+    Drawn at :data:`GRID_SCALE`, the grid's own scale, so text and strokes match the 3x3 figures.
+    """
+    panels = [(dataset, [(run, curve) for run, curve in members if curve is not None])
+              for dataset, members in panels]
+    panels = [panel for panel in panels if panel[1]]
+    if not panels:
+        return []
+    scale = GRID_SCALE
+    _, folder, xlabel, ylabel, _ = CURVE_TYPES[CROSS_DATASET_DIRFAR_KIND]
+    side, gap = CROSS_DATASET_DIRFAR_PANEL, CROSS_DATASET_DIRFAR_GAP
+    # Generous margins: `save_figure` crops to the artists.
+    left, right, top, bottom = 1.6, 0.6, 0.8, 1.8
+    width = left + len(panels) * side + (len(panels) - 1) * gap + right
+    height = bottom + side + top
+    figure = plt.figure(figsize=(width, height))
+    figure.patch.set_facecolor(SURFACE)
+
+    handles: dict[str, object] = {}
+    rows, axes_list = [], []
+    for index, (dataset, members) in enumerate(panels):
+        axes = figure.add_axes(((left + index * (side + gap)) / width, bottom / height,
+                                side / width, side / height))
+        axes_list.append(axes)
+        series = [Series(ATTACK_LABELS[run.attack], ATTACK_SLOTS[run.attack], curve,
+                         dashes=CROSS_DATASET_DIRFAR_FEATURES[run.feature][1],
+                         dash_label=CROSS_DATASET_DIRFAR_FEATURES[run.feature][0])
+                  for run, curve in members]
+        rows.append(draw_identification_panel(axes, series, handles, scale=scale, note=False)
+                    .assign(dataset=dataset, known_config=CROSS_DATASET_DIRFAR_CONFIG))
+        if dataset in CROSS_DATASET_DIRFAR_Y_LIMITS:
+            zoom_y_axis(axes, *CROSS_DATASET_DIRFAR_Y_LIMITS[dataset])
+        style_axes(axes, xlabel if index == len(panels) // 2 else "",
+                   ylabel if index == 0 else "", CROSS_DATASET_LABELS[dataset],
+                   title_size=FONT_AXIS_LABEL, scale=scale)
+        # The right-hand FAR tick reads "1.0" rather than `log_far_axis`'s bare "1" (2026-12-20),
+        # so it reads as a rate like the other ticks. This figure only: the 3x3 grids still say "1".
+        axes.xaxis.set_major_formatter(
+            FuncFormatter(lambda value, _: "1.0" if value == 1.0 else f"{value:g}"))
+        # **Tick labels upright on both axes (2026-12-20)**, unlike the 3x3 grids, which rotate
+        # y by 45 degrees and `log_far_axis` rotates x by -45. Upright fits here: the five FAR
+        # ticks are >1 in apart on a 5 in panel, and each panel's y labels have the gap before it
+        # to themselves. The padding is scaled with the text, so the first panel's two origin
+        # labels ("0.0" and "0.01") stay apart.
+        axes.tick_params(axis="x", labelrotation=0)
+        axes.tick_params(pad=4.0 * scale)
+
+    # Colour block in attack-registry order, whatever order the panels drew them in. Samples are
+    # solid, since this block names the hue and the dash blocks name the pattern. One column: it
+    # sits in a panel corner, which is taller than it is wide.
+    line_width = LINE_WIDTH * scale
+    by_attack = [Line2D([], [], color=handles[ATTACK_LABELS[attack]].get_color(),
+                        linewidth=line_width, label=ATTACK_LABELS[attack])
+                 for attack in ATTACKS if ATTACK_LABELS[attack] in handles]
+    # The grey dashed chance line, named as the last "attack" (2026-12-20): a paper reader needs
+    # it decoded without a caption. Appended last, so it sits under Logistic. The sample copies
+    # how `draw_identification_panel` draws it.
+    by_attack.append(Line2D([], [], color=TEXT_MUTED, linewidth=1.2 * scale,
+                            linestyle=BASELINE_DASH, label=CROSS_DATASET_DIRFAR_CHANCE_LABEL))
+    # **The legend lives inside the panels, in their upper-left corners** (2026-12-20), not in a
+    # strip under them, which saves the strip's height. The corner is free because every curve
+    # rises from left to right and starts low. The Attack block goes in the first panel. Each dash
+    # block goes in the first panel that draws one of its features: the text corpora's Feature
+    # block joins the Attack block, and VisionArena's block sits in its own panel, the only one it
+    # describes. Blocks sharing a panel stack downwards, left-aligned.
+    in_panel: dict[int, list] = defaultdict(list)
+    in_panel[0].append(("Attack", by_attack))
+    for title, features in CROSS_DATASET_DIRFAR_DASH_BLOCKS:
+        owner = next((index for index, (_, members) in enumerate(panels)
+                      if any(run.feature in features for run, _ in members)), None)
+        if owner is None:
+            continue
+        drawn = {run.feature for run, _ in panels[owner][1]}
+        in_panel[owner].append((title, [
+            Line2D([], [], color=TEXT_SECONDARY, linewidth=line_width,
+                   linestyle=line_style(CROSS_DATASET_DIRFAR_FEATURES[feature][1]),
+                   label=CROSS_DATASET_DIRFAR_FEATURES[feature][0])
+            for feature in features if feature in drawn]))
+    for index, blocks in in_panel.items():
+        axes, above = axes_list[index], None
+        for title, entries in blocks:
+            # The default sample length, as on the 3x3 grids (a 3.2 em sample read as too long).
+            # Every dash pattern here shows at least one break within it. Tighter row spacing
+            # than the default, since these blocks share the panel with the data.
+            placement = ({"loc": "upper left", "borderaxespad": 0.3} if above is None else
+                         {"loc": "upper left", "borderaxespad": 0.0,
+                          "bbox_to_anchor": tuple(stack_below(figure, axes, above,
+                                                              align="left"))})
+            legend = axes.legend(handles=entries, title=title, frameon=False,
+                                 fontsize=FONT_LEGEND * scale, labelcolor=TEXT_PRIMARY,
+                                 alignment="left", handletextpad=0.4, labelspacing=0.35,
+                                 borderpad=0.2, **placement)
+            style_legend(legend, scale)
+            # A second `.legend()` call on one axes replaces the first, so each is adopted.
+            axes.add_artist(legend)
+            above = legend
+
+    stem = (output_dir / folder / "by_dataset"
+            / f"{NO_DEFENSE}_{CROSS_DATASET_DIRFAR_CONFIG}")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    pd.concat(rows, ignore_index=True).to_csv(stem.parent / f"{stem.name}.csv", index=False)
+    return [save_figure(figure, stem)]
+
+
 #: Height of one row of a variants dumbbell chart, in inches. These charts are read as a ranking,
 #: and the rows are single marks rather than anything with internal structure, so the pitch only
 #: has to keep two adjacent rows apart.
@@ -4365,8 +4936,14 @@ def figure_datasets(figure: "PlannedFigure") -> frozenset:
     Every figure is filed under its dataset, so the first segment of the name answers it -- the
     same property :func:`figure_family` reads one segment further in, and for the same reason: the
     path is the figure's identity, so nothing has to be recorded beside the plan.
+
+    A figure under :data:`CROSS_DATASET_DIR` answers with every corpus its runs come from, so
+    ``--datasets`` draws it only when all of them are selected.
     """
-    return frozenset((figure.name.partition("/")[0],))
+    head = figure.name.partition("/")[0]
+    if head == CROSS_DATASET_DIR:
+        return frozenset(run.dataset for run in figure.runs)
+    return frozenset((head,))
 
 
 def parse_args() -> argparse.Namespace:
@@ -4422,6 +4999,13 @@ def parse_args() -> argparse.Namespace:
                              f"run of a corpus it builds any of. So it is not in the cache key -- "
                              f"a narrowed sweep writes what a full one would and leaves every "
                              f"unselected figure's manifest entry standing.")
+    parser.add_argument("--cross-dataset", action="store_true",
+                        help=f"Draw only the figures under {CROSS_DATASET_DIR}/ (the paper's rows of "
+                             f"one panel per corpus) and leave the rest of the tree alone. Builds "
+                             f"only what they read: the runs they draw, and for the DIR-FAR figure "
+                             f"one curve family at one known configuration. Combines with "
+                             f"--families. Like --families, it narrows what is drawn, never what "
+                             f"is planned or measured.")
     parser.add_argument("--attacks", nargs="+", choices=(*ATTACKS, "all"), default=None,
                         metavar="ATTACK",
                         help=f"Which attacks to draw (default: "
@@ -4531,6 +5115,12 @@ class PlannedFigure:
     build: object
     builds: tuple | None = None
     reads_context: bool = True
+    #: The :data:`CURVE_FAMILIES` keys and known configurations this figure reads, or ``None``
+    #: for all of them. A sweep builds the union over the figures it draws, so a figure that reads
+    #: one cell of one family (the cross-dataset DIR-FAR figure) does not pay for the rest.
+    #: Declaring too little silently drops a series; ``None`` is the safe default.
+    curve_families: tuple | None = None
+    configs: tuple | None = None
 
     @property
     def needs_curves(self) -> tuple:
@@ -4540,6 +5130,16 @@ class PlannedFigure:
         payload = "|".join([settings, *(f"{run.directory.name}:{run_digest(run)}"
                                         for run in self.runs)])
         return hashlib.sha1(payload.encode()).hexdigest()[:16]
+
+
+def declared_union(declarations) -> set | None:
+    """The union of several figures' declarations, or ``None`` (everything) if any is ``None``."""
+    union = set()
+    for declared in declarations:
+        if declared is None:
+            return None
+        union.update(declared)
+    return union
 
 
 class PlotCache:
@@ -4604,15 +5204,21 @@ class PlotCache:
 
 
 def run_curves(run: Run, open_tables: dict[str, pd.DataFrame],
-               open_bootstrap: AuthorBootstrap) -> dict:
+               open_bootstrap: AuthorBootstrap, families=None) -> dict:
     """Every curve one run contributes, keyed by curve family then by configuration.
 
     The unit of work :func:`build_curves` hands to a worker. It is one *run* rather than one
     (run, configuration) cell because a cell is small enough that per-job overhead would start to
     show. ``open_tables`` holds every unknown document, in-set or not (see
     :func:`config_predictions`).
+
+    ``families`` limits it to those :data:`CURVE_FAMILIES` keys; ``None`` builds every one. A
+    family left out comes back empty, exactly as one with nothing to build does.
     """
     curves: dict[str, dict] = {family: {} for family in CURVE_FAMILIES}
+
+    def wanted(*names: str) -> bool:
+        return families is None or any(name in families for name in names)
 
     # The known pool per configuration, for the identification note's "cand." line: documents
     # at the document level, users at the author level.
@@ -4625,7 +5231,6 @@ def run_curves(run: Run, open_tables: dict[str, pd.DataFrame],
                       for row in rolling.drop_duplicates("known_config").itertuples()}
 
     for tag, table in open_tables.items():
-        panel = PanelWeights(open_bootstrap, table["true_author"])
         # The one open-set family with a baseline, so the one that needs the known side's prior.
         # Built from *this* table's in-set rows rather than reusing the in-set loop's: the two
         # populations are filtered on different columns, and a baseline has to describe the
@@ -4633,25 +5238,37 @@ def run_curves(run: Run, open_tables: dict[str, pd.DataFrame],
         open_baseline = config_baseline(run.dataset, tag,
                                         table.loc[table["author_in_known"].astype(bool),
                                                   "true_author"])
-        curves["identification"][tag] = config_identification(table, panel, open_baseline)
         pool_docs, pool_users = known_pool.get(tag, (None, None))
-        curves["identification"][tag].n_candidates = pool_docs
+        if wanted("identification", "identification_cmc", "identification_words"):
+            panel = PanelWeights(open_bootstrap, table["true_author"])
+        if wanted("identification"):
+            curves["identification"][tag] = config_identification(table, panel, open_baseline)
+            curves["identification"][tag].n_candidates = pool_docs
         # The author level is the same curves over one row per person. `author_table` collapses
         # the table and the weights follow it.
-        people = author_table(table)
-        people_panel = PanelWeights(open_bootstrap, people["true_author"])
-        curves["identification_authors"][tag] = config_identification_authors(
-            table, people, people_panel, open_baseline)
-        curves["identification_authors"][tag].n_candidates = pool_users
+        if wanted("identification_authors", "identification_cmc_authors"):
+            people = author_table(table)
+            people_panel = PanelWeights(open_bootstrap, people["true_author"])
+        if wanted("identification_authors"):
+            curves["identification_authors"][tag] = config_identification_authors(
+                table, people, people_panel, open_baseline)
+            curves["identification_authors"][tag].n_candidates = pool_users
         # The other slice of the same surface: threshold pinned, k on the axis.
-        curves["identification_cmc"][tag] = config_identification_cmc(table, panel, open_baseline)
-        curves["identification_cmc"][tag].n_known = pool_docs
-        curves["identification_cmc_authors"][tag] = config_identification_cmc_authors(
-            table, people, people_panel, open_baseline)
-        curves["identification_cmc_authors"][tag].n_known = pool_users
+        if wanted("identification_cmc"):
+            curves["identification_cmc"][tag] = config_identification_cmc(table, panel,
+                                                                          open_baseline)
+            curves["identification_cmc"][tag].n_known = pool_docs
+        if wanted("identification_cmc_authors"):
+            curves["identification_cmc_authors"][tag] = config_identification_cmc_authors(
+                table, people, people_panel, open_baseline)
+            curves["identification_cmc_authors"][tag].n_known = pool_users
         # One operating point, split by the target's length. Absent without the corpus parquet,
         # the only source of the word counts.
         for level, suffix in (("document", ""), ("author", "_authors")):
+            if not wanted(f"identification_words{suffix}"):
+                continue
+            if suffix == "_authors" and not wanted("identification_words"):
+                panel = PanelWeights(open_bootstrap, table["true_author"])
             by_words = config_identification_by_words(table, panel, run.dataset, tag, level=level)
             if by_words is not None:
                 by_words.n_candidates = pool_users if level == "author" else pool_docs
@@ -4659,7 +5276,8 @@ def run_curves(run: Run, open_tables: dict[str, pd.DataFrame],
     return curves
 
 
-def warm_baselines(runs: list[Run], tables: dict[Run, dict[str, pd.DataFrame]]) -> None:
+def warm_baselines(runs: list[Run], tables: dict[Run, dict[str, pd.DataFrame]],
+                   word_counts: bool = True) -> None:
     """Fill :func:`known_inclusion`'s memo in this process, before the curve workers fork.
 
     The Monte Carlo behind the proportional baseline depends only on (dataset, known
@@ -4668,9 +5286,12 @@ def warm_baselines(runs: list[Run], tables: dict[Run, dict[str, pd.DataFrame]]) 
     inherits whatever the parent has already computed, so filling the memo here means it is paid
     for six times rather than once per worker -- and the workers, which would each have filled
     their own copy, get it for free.
+
+    ``word_counts=False`` skips :func:`document_word_counts`, which streams every conversation's
+    text and is the slowest part of a small build; only the word-count families read it.
     """
     wanted = sorted({(run.dataset, tag) for run in runs for tag in tables[run]})
-    for dataset in sorted({dataset for dataset, _ in wanted}):
+    for dataset in sorted({dataset for dataset, _ in wanted}) if word_counts else ():
         document_word_counts(dataset)
     missing = [key for key in wanted if key not in _INCLUSION]
     if not missing:
@@ -4684,7 +5305,7 @@ def warm_baselines(runs: list[Run], tables: dict[Run, dict[str, pd.DataFrame]]) 
 
 
 def build_curves(runs: list[Run], bootstrap_replicates: int, workers: int = 1,
-                 needed: list[Run] | None = None):
+                 needed: list[Run] | None = None, configs=None, families=None):
     """Every curve every figure needs, built once per (run, configuration).
 
     One pass over the predictions, in workers. Runs whose files predate the known-configuration
@@ -4709,8 +5330,21 @@ def build_curves(runs: list[Run], bootstrap_replicates: int, workers: int = 1,
     inconsistent with the ones it redraws. So a cached sweep still pays for reading and skips the
     expensive half. The caller guarantees that every run feeding a figure it intends to draw is in
     ``needed``; a figure whose runs are not all built would silently lose the missing series.
+
+    **Without a bootstrap (``bootstrap_replicates == 0``, the default) only ``needed`` is read.**
+    The universe of users is what the bands are drawn over, and there are no bands, so nothing
+    depends on it: every curve is a property of its own run's table alone. That was verified on
+    the cross-dataset DIR-FAR figure, whose CSV is identical whether every run of a corpus is read
+    or only its own 18.
+
+    ``configs`` and ``families`` restrict the build to those configuration tags and
+    :data:`CURVE_FAMILIES` keys (``None`` = all). The caller passes the union over every figure
+    being drawn, so a sweep drawing one cell of one family builds only that.
     """
-    open_tables = {run: config_predictions(run, in_set_only=False) for run in runs}
+    if bootstrap_replicates == 0 and needed is not None:
+        runs = [run for run in runs if run in needed]
+    open_tables = {run: config_predictions(run, in_set_only=False, configs=configs)
+                   for run in runs}
     for run in runs:
         if not open_tables[run]:
             print(f"  {run.directory.name}: no predictions_<attack>_known<XXYY>.csv -- this run "
@@ -4720,9 +5354,11 @@ def build_curves(runs: list[Run], bootstrap_replicates: int, workers: int = 1,
     open_bootstrap = AuthorBootstrap(open_authors, n_replicates=bootstrap_replicates)
 
     live = [run for run in runs if open_tables[run]]
-    warm_baselines(live, open_tables)
+    warm_baselines(live, open_tables,
+                   word_counts=families is None or any(family.startswith("identification_words")
+                                                       for family in families))
     heavy = [run for run in live if needed is None or run in needed]
-    results = run_jobs([(run_curves, (run, open_tables[run], open_bootstrap), {})
+    results = run_jobs([(run_curves, (run, open_tables[run], open_bootstrap, families), {})
                         for run in heavy], workers)
 
     # Keyed by family rather than unpacked into a tuple: a positional bug waiting to happen.
@@ -4993,6 +5629,36 @@ def main() -> None:
                      {}),
                     builds=(), reads_context=False))
 
+    # The one figure that spans corpora: every corpus's precision/recall panel in a row, for a
+    # paper. Planned only when every panel has runs (see `cross_dataset_pr_runs`), once per scope.
+    cross_runs = cross_dataset_pr_runs(clustering)
+    if cross_runs is not None:
+        for scope in CLUSTERING_SCOPES:
+            prefix = "/".join(part for part in (f"{CROSS_DATASET_DIR}/clustering",
+                                                CLUSTERING_SCOPES[scope][0]) if part)
+            plan.append(PlannedFigure(
+                f"{prefix}/precision_recall/by_dataset", cross_runs,
+                lambda ctx, scope=scope:
+                (plot_clustering_precision_recall_by_dataset,
+                 (list(cross_runs), PLOTS_DIR / CROSS_DATASET_DIR / "clustering", scope), {}),
+                builds=(), reads_context=False))
+    # Its attribution counterpart, which does read built curves (one family, one configuration,
+    # from each corpus's own build, so its curves are the grid figures' to the digit).
+    cross_attribution = cross_dataset_dirfar_runs(runs)
+    if cross_attribution is not None:
+        plan.append(PlannedFigure(
+            f"{CROSS_DATASET_DIR}/{CURVE_TYPES[CROSS_DATASET_DIRFAR_KIND][1]}/by_dataset/"
+            f"{NO_DEFENSE}_{CROSS_DATASET_DIRFAR_CONFIG}",
+            tuple(run for group in cross_attribution.values() for run in group),
+            lambda ctx:
+            (plot_identification_by_dataset,
+             ([(dataset, [(run, ctx.family(dataset, CROSS_DATASET_DIRFAR_KIND).get(run, {})
+                           .get(CROSS_DATASET_DIRFAR_CONFIG)) for run in group])
+               for dataset, group in cross_attribution.items()],
+              PLOTS_DIR / CROSS_DATASET_DIR), {}),
+            curve_families=(CROSS_DATASET_DIRFAR_KIND,),
+            configs=(CROSS_DATASET_DIRFAR_CONFIG,)))
+
     # The selected attacks are in the key as well: they decide which series a figure carries,
     # and an unselected run is absent from the run tuple, so without them a narrowed sweep and a
     # full one would disagree about a figure they both call current.
@@ -5009,7 +5675,9 @@ def main() -> None:
     # the full redraw the flag exists to avoid.
     selected = [figure for figure in plan
                 if (families is None or figure_family(figure.name) in families)
-                and (datasets is None or figure_datasets(figure) <= datasets)]
+                and (datasets is None or figure_datasets(figure) <= datasets)
+                and (not args.cross_dataset
+                     or figure.name.startswith(f"{CROSS_DATASET_DIR}/"))]
     stale = [figure for figure in selected if not cache.is_current(figure)]
     print(f"{len(selected) - len(stale)} of {len(selected)} figure(s) already current"
           f"{'  (--force ignored the cache)' if args.force else ''}")
@@ -5047,7 +5715,14 @@ def main() -> None:
         output_dir = PLOTS_DIR / dataset
         print(f"\n[{DATASET_LABELS[dataset]}] building {len(wanted)} of {len(dataset_runs)} "
               f"run(s) -> {output_dir}/")
-        context.built[dataset] = build_curves(dataset_runs, replicates, args.jobs, needed=wanted)
+        # Only the families and configurations the figures being drawn read: the union over
+        # them, or everything as soon as one of them declares none.
+        readers = [figure for figure in stale if figure.reads_context
+                   and any(run.dataset == dataset for run in figure.runs)]
+        context.built[dataset] = build_curves(
+            dataset_runs, replicates, args.jobs, needed=wanted,
+            configs=declared_union(figure.configs for figure in readers),
+            families=declared_union(figure.curve_families for figure in readers))
 
     # --- draw ------------------------------------------------------------------
     jobs = [figure.build(context) for figure in stale]
